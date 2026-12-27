@@ -1,0 +1,13 @@
+# Research and Verification Log — PC-1357
+
+1. **Prior-submission & source inspection:** Retrieved Physics Commons issue list (`--state all`) and read accepted Issue #3824 in full (custom 2D square-lattice kinetic-bottleneck Hamiltonian, first-passage probability bounds) to ensure 100% disjointness. Downloaded and inspected PDFs of Teza et al. (`arXiv:2502.01758v3`) and Lu & Raz (`arXiv:1609.05271v1`) to verify PDF-printed equation numbers (HTML view of `2502.01758v3` shifts equation numbers by $+1$ relative to PDF).
+2. **Primary-source discrepancies found:**
+   - Teza et al. PDF-printed Eq. (30) (HTML Eq. (31)) prints a linear RHS $\sum_i (a_2 e^{\lambda_2 t} v_{2,i} + a_3 e^{\lambda_3 t} v_{3,i})$, which vanishes identically by probability conservation; corrected to $\frac{1}{2}a_2^2 e^{2\lambda_2 t}\sum_i v_{2,i}^2/\pi_{b,i}$.
+   - Lu & Raz (`arXiv:1609.05271v1`, PDF p. 7) & Teza et al. Sec. 2.1.5 (PDF p. 24) printed parameters $(T_c=0.30, T_h=0.78, T_b=10)$ fail to cross ($|a_2(0.30)| > |a_2(0.78)|$, verified across 6 permutations and 6 rate rules); true strong zero lies at $T_{\mathrm{SM}}\approx 0.0550109730$.
+   - Teza et al. Sec. 3.1 Eq. (71) prints $u=0.815$ at $K=-0.95, J=-1, I=1, \beta=1.5385$ vs exact $\tanh(\beta K/2)\approx -0.6235$.
+3. **Model exploration & self-corrections:**
+   - Initial coarse variational scan suggested possible first-order transitions in strongly repulsive BEG ($K\le -0.5$); exact Landau $c_4$ derivation proved $K_{\min}/J = -1/5$ for continuous-boundary tricriticality, confirming those points were second-order.
+   - Initial `BW-S` exploratory run used `J=0.20` (smooth crossover) and `float64` `eigh` (lost digits when $g_3/g_1=5000$ at $N=20$). Upgraded to `J=0.50` (sharp single first-order transition, latent heat $1.0748$, barrier $0.01919$, strict $\beta$ metastability), exact Kurtz $N\to\infty$ ODE, 150-dps `mpmath` finite-$N$ spectra ($N=4,6,8$), and MCS-scaled microscopic Gillespie CTMC ($N=24,48$).
+   - Fixed three implementation bugs caught before packaging: unused variable warning `pw_h` in C++17 (`-Werror`), `flint.arb.mid()` string parsing (`radius=False`), SymPy symbol assumption `positive=False` rejecting $q_0=1/3$, and Arb interval-widening during damped fixed-point iteration (resolved via 100-dps `mpmath` solve + direct 80-dps Arb ball evaluation).
+4. **CTMC timescale alignment:** First C++17 run used raw per-flip rate $n_a/N$, compressing time by $1/N$; rescaled rates by $N$ (standard MCS-per-spin time) so $N=24$, $N=48$, and the Kurtz ODE share a single physical time axis.
+5. **Final verification:** See `check_output.txt`, `summary.json`, `manifest.json`, and `trace/events.jsonl`.

@@ -1,0 +1,10 @@
+Licensing for PC-1357 submission repository:
+
+- Prose, proofs, documentation, and data artifacts (`*.md`, `data/*.json`,
+  `check_output.txt`, `summary.json`, `trace/events.jsonl`): CC BY 4.0
+  (https://creativecommons.org/licenses/by/4.0/).
+- Source code (`*.py`, `*.cpp`, `*.sh`): Apache License 2.0
+  (https://www.apache.org/licenses/LICENSE-2.0).
+
+No third-party copyrighted PDFs, `.tex` sources, or checking programs are
+redistributed in this repository.
