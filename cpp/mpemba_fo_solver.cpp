@@ -453,6 +453,8 @@ struct SimplexSpec {
     ld lam2, lam3, lam4;
     ld max_db_err;
     ld max_res, max_orth;
+    ld lZ;
+    std::vector<ld> lp_norm;
     std::vector<ld> v2_sym; // eigenvector of S (column 1)
 };
 
@@ -486,7 +488,13 @@ SimplexSpec solve_bw_finite_N(const BWParams& bp, int N, double Tb) {
     }
     ld Z = 0.0L;
     out.pi.resize(M);
-    for (int k = 0; k < M; ++k) { out.pi[k] = safe_exp(lp[k] - lmax); Z += out.pi[k]; }
+    out.lp_norm.resize(M);
+    for (int k = 0; k < M; ++k) {
+        out.lp_norm[k] = lp[k] - lmax;
+        out.pi[k] = safe_exp(out.lp_norm[k]);
+        Z += out.pi[k];
+    }
+    out.lZ = std::log(Z);
     for (int k = 0; k < M; ++k) out.pi[k] /= Z;
 
     std::vector<ld> S(M * M, 0.0L);
@@ -540,15 +548,14 @@ ld eval_bw_a2(const SimplexSpec& sp, double T0) {
         lmax = std::max(lmax, lp[k]);
     }
     ld Z = 0.0L;
-    std::vector<ld> p0(sp.M);
-    for (int k = 0; k < sp.M; ++k) { p0[k] = safe_exp(lp[k] - lmax); Z += p0[k]; }
-    for (int k = 0; k < sp.M; ++k) p0[k] /= Z;
-    // Note: use log-space sqrt(pi[k]) = exp(0.5*(log_deg-E/Tb - lZ))?
-    // Already computed pi[k] safely for BW-A (g_3=30, N<=24). Guard tiny pi[k].
+    for (int k = 0; k < sp.M; ++k) Z += safe_exp(lp[k] - lmax);
+    ld lZ0 = std::log(Z);
+    // Compute p0[k] / sqrt(pi[k]) in log space to avoid underflow at larger N.
     ld acc = 0.0L;
     for (int k = 0; k < sp.M; ++k) {
-        if (sp.pi[k] > 0.0L && p0[k] > 0.0L) {
-            acc += (p0[k] / std::sqrt(sp.pi[k])) * sp.v2_sym[k];
+        ld log_ratio = (lp[k] - lmax - lZ0) - 0.5L * (sp.lp_norm[k] - sp.lZ);
+        if (log_ratio > -1000.0L) {
+            acc += safe_exp(log_ratio) * sp.v2_sym[k];
         }
     }
     return acc;
@@ -838,10 +845,21 @@ SpinScan solve_beg_spin(const std::string& name, int N, double J, double K, doub
 }
 
 // ---------- Module D1: Microscopic BW-S Gillespie CTMC ----------
-void run_bws_ctmc(const BWParams& bp, int N, double Tc, double Tw, double Tb, int n_traj,
-                  uint64_t seed, std::vector<double>& times, std::vector<double>& p2c, std::vector<double>& p2w,
-                  std::vector<double>& p3c, std::vector<double>& p3w,
-                  std::vector<double>& l1c, std::vector<double>& l1w) {
+struct BwsFptSummary {
+    double mfpt_05_c, se_05_c, mfpt_05_w, se_05_w;
+    double mfpt_075_c, se_075_c, mfpt_075_w, se_075_w;
+    double mfpt_090_c, se_090_c, mfpt_090_w, se_090_w;
+    double median_05_c, median_05_w;
+    double surv_05_c_t10, surv_05_w_t10;
+    double surv_05_c_t20, surv_05_w_t20;
+    double surv_05_c_t40, surv_05_w_t40;
+    int censored_090_c, censored_090_w;
+};
+
+BwsFptSummary run_bws_ctmc(const BWParams& bp, int N, double Tc, double Tw, double Tb, int n_traj,
+                           uint64_t seed, std::vector<double>& times, std::vector<double>& p2c, std::vector<double>& p2w,
+                           std::vector<double>& p3c, std::vector<double>& p3w,
+                           std::vector<double>& l1c, std::vector<double>& l1w) {
     Rng rng(seed);
     double G = bp.g[0] + bp.g[1] + bp.g[2];
     auto ps_b = bw_mf_eq(bp, Tb);
@@ -879,8 +897,16 @@ void run_bws_ctmc(const BWParams& bp, int N, double Tc, double Tw, double Tb, in
     p3c.assign(nT, 0.0); p3w.assign(nT, 0.0);
     l1c.assign(nT, 0.0); l1w.assign(nT, 0.0);
     double t_max = times.back();
+    const double t_fpt_cap = 1.0e5;
 
-    auto run_one = [&](double T0, std::vector<double>& mp2, std::vector<double>& mp3, std::vector<double>& ml1) {
+    std::vector<double> f05c, f05w, f75c, f75w, f90c, f90w;
+    f05c.reserve(n_traj); f05w.reserve(n_traj);
+    f75c.reserve(n_traj); f75w.reserve(n_traj);
+    f90c.reserve(n_traj); f90w.reserve(n_traj);
+    int cens_c = 0, cens_w = 0;
+
+    auto run_one = [&](double T0, std::vector<double>& mp2, std::vector<double>& mp3, std::vector<double>& ml1,
+                       std::vector<double>& vf05, std::vector<double>& vf75, std::vector<double>& vf90, int& cens) {
         auto n = sample_eq(T0);
         double t = 0.0;
         int ti = 0;
@@ -893,7 +919,13 @@ void run_bws_ctmc(const BWParams& bp, int N, double Tc, double Tw, double Tb, in
             ml1[idx] += std::fabs(f1 - ps_b[0]) + std::fabs(f2 - ps_b[1]) + std::fabs(f3 - ps_b[2]);
         };
         while (ti < nT && times[ti] <= t) record(ti++);
-        while (t < t_max) {
+        double hit05 = -1.0, hit75 = -1.0, hit90 = -1.0;
+        double f3_0 = static_cast<double>(n[2]) / N;
+        if (f3_0 >= 0.50 - 1e-12) hit05 = 0.0;
+        if (f3_0 >= 0.75 - 1e-12) hit75 = 0.0;
+        if (f3_0 >= 0.90 - 1e-12) hit90 = 0.0;
+
+        while (t < t_max || (hit90 < 0.0 && t < t_fpt_cap)) {
             double rates[6];
             int rf_s[6], rt_s[6];
             double R = 0.0;
@@ -903,9 +935,6 @@ void run_bws_ctmc(const BWParams& bp, int N, double Tc, double Tw, double Tb, in
                     if (st == sf) continue;
                     rf_s[idx] = sf; rt_s[idx] = st;
                     if (n[sf] == 0) { rates[idx++] = 0.0; continue; }
-                    double Ea = bp.E[sf] - 0.5 * bp.J * static_cast<double>(n[sf] * n[sf]) / N;
-                    double Eb = bp.E[st] - 0.5 * bp.J * static_cast<double>(n[st] * n[st]) / N;
-                    (void)Ea; (void)Eb;
                     double dE = (bp.E[st] - bp.E[sf])
                                 - 0.5 * bp.J * (static_cast<double>((n[sf] - 1) * (n[sf] - 1) + (n[st] + 1) * (n[st] + 1)
                                                                     - n[sf] * n[sf] - n[st] * n[st])) / N;
@@ -921,24 +950,65 @@ void run_bws_ctmc(const BWParams& bp, int N, double Tc, double Tw, double Tb, in
             double t_next = t + dt;
             while (ti < nT && times[ti] <= t_next) record(ti++);
             t = t_next;
-            if (t >= t_max) break;
+            if (t >= t_max && hit90 >= 0.0) break;
+            if (t >= t_fpt_cap) break;
             double u2 = rng.uniform() * R, acc = 0.0;
             int chosen = 5;
             for (int j = 0; j < 6; ++j) { acc += rates[j]; if (u2 <= acc) { chosen = j; break; } }
             n[rf_s[chosen]] -= 1;
             n[rt_s[chosen]] += 1;
+            double f3_now = static_cast<double>(n[2]) / N;
+            if (hit05 < 0.0 && f3_now >= 0.50 - 1e-12) hit05 = t;
+            if (hit75 < 0.0 && f3_now >= 0.75 - 1e-12) hit75 = t;
+            if (hit90 < 0.0 && f3_now >= 0.90 - 1e-12) hit90 = t;
         }
         while (ti < nT) record(ti++);
+        if (hit05 < 0.0) hit05 = t_fpt_cap;
+        if (hit75 < 0.0) hit75 = t_fpt_cap;
+        if (hit90 < 0.0) { hit90 = t_fpt_cap; ++cens; }
+        vf05.push_back(hit05); vf75.push_back(hit75); vf90.push_back(hit90);
     };
     for (int tr = 0; tr < n_traj; ++tr) {
-        run_one(Tc, p2c, p3c, l1c);
-        run_one(Tw, p2w, p3w, l1w);
+        run_one(Tc, p2c, p3c, l1c, f05c, f75c, f90c, cens_c);
+        run_one(Tw, p2w, p3w, l1w, f05w, f75w, f90w, cens_w);
     }
     for (int i = 0; i < nT; ++i) {
         p2c[i] /= n_traj; p2w[i] /= n_traj;
         p3c[i] /= n_traj; p3w[i] /= n_traj;
         l1c[i] /= n_traj; l1w[i] /= n_traj;
     }
+    auto mean_se = [](const std::vector<double>& v) -> std::pair<double, double> {
+        double m = 0.0;
+        for (double x : v) m += x;
+        m /= static_cast<double>(v.size());
+        double var = 0.0;
+        for (double x : v) { double d = x - m; var += d * d; }
+        var /= static_cast<double>(v.size() - 1);
+        return {m, std::sqrt(var / static_cast<double>(v.size()))};
+    };
+    auto surv_at = [](const std::vector<double>& v, double t) -> double {
+        int c = 0;
+        for (double x : v) if (x > t) ++c;
+        return static_cast<double>(c) / static_cast<double>(v.size());
+    };
+    auto median_of = [](std::vector<double> v) -> double {
+        std::sort(v.begin(), v.end());
+        size_t n = v.size();
+        return (n % 2 == 1) ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+    };
+    auto m05c = mean_se(f05c), m05w = mean_se(f05w);
+    auto m75c = mean_se(f75c), m75w = mean_se(f75w);
+    auto m90c = mean_se(f90c), m90w = mean_se(f90w);
+    return {
+        m05c.first, m05c.second, m05w.first, m05w.second,
+        m75c.first, m75c.second, m75w.first, m75w.second,
+        m90c.first, m90c.second, m90w.first, m90w.second,
+        median_of(f05c), median_of(f05w),
+        surv_at(f05c, 10.0), surv_at(f05w, 10.0),
+        surv_at(f05c, 20.0), surv_at(f05w, 20.0),
+        surv_at(f05c, 40.0), surv_at(f05w, 40.0),
+        cens_c, cens_w
+    };
 }
 
 // ---------- Module D2: 2D 10-state Potts lattice (exact Baxter T_t = 1/ln(1+sqrt(10))) ----------
@@ -1180,6 +1250,44 @@ int main() {
     };
     double T_sm_lin = bisect_zero([&](double T0) { return bw_mf_a2_lin(bws, jac_s, ps_s, T0); }, 0.04, Tt_bws - 0.001);
     double T_sm_nl = bisect_zero([&](double T0) { return bw_mf_a2_nl(bws, Tb_s, jac_s, ps_s, T0); }, 0.04, Tt_bws - 0.001);
+    double t_end_nl_default = std::min(15.0 / std::fabs(jac_s.lam2), 1.5e4);
+    {
+        double gap_nl = std::fabs(jac_s.lam3 - jac_s.lam2);
+        if (gap_nl > 0.0) t_end_nl_default = std::min(t_end_nl_default, std::max(8.0 / gap_nl, 2.0 / std::fabs(jac_s.lam2)));
+    }
+    auto eval_tsm_at_tend = [&](double t_end) {
+        auto fn = [&](double T0) {
+            auto p = bw_mf_eq(bws, T0);
+            int nsteps = std::max(4000, static_cast<int>(std::ceil(t_end / 0.1)));
+            double dt = t_end / nsteps;
+            for (int s = 0; s < nsteps; ++s) p = bw_rk4_step(bws, Tb_s, p, dt);
+            double amp = jac_s.l2[0] * (p[0] - ps_s[0]) + jac_s.l2[1] * (p[1] - ps_s[1]);
+            return amp * std::exp(-jac_s.lam2 * t_end);
+        };
+        return bisect_zero(fn, 0.04, Tt_bws - 0.001);
+    };
+    const double t_ends_chk[] = {200.0, 400.0, t_end_nl_default, 1000.0, 1500.0};
+    auto ode_hit_times = [&](double T0) {
+        auto p = bw_mf_eq(bws, T0);
+        const double thrs[] = {0.50, 0.75, 0.90, 0.95, 0.98};
+        std::array<double, 5> hits = {-1.0, -1.0, -1.0, -1.0, -1.0};
+        const double dt = 0.02;
+        double t = 0.0;
+        for (int s = 0; s < 25000; ++s) {
+            auto pn = bw_rk4_step(bws, Tb_s, p, dt);
+            for (int j = 0; j < 5; ++j) {
+                if (hits[j] < 0.0 && p[2] < thrs[j] && pn[2] >= thrs[j]) {
+                    double frac = (thrs[j] - p[2]) / (pn[2] - p[2]);
+                    hits[j] = t + frac * dt;
+                }
+            }
+            p = pn;
+            t += dt;
+        }
+        return hits;
+    };
+    auto hits_ode_c = ode_hit_times(0.085);
+    auto hits_ode_w = ode_hit_times(0.148);
 
     // Verify exact RK4 nonlinear trajectories for Tc = T_sm_nl (and cold Tc2 = 0.05) vs Tw = 0.148 < Tt_bws
     auto run_bws_traj_cross = [&](double Tc, double Tw, double& t_l1, double& t_kl, double& t_chi2, double& dt_chk) {
@@ -1230,6 +1338,19 @@ int main() {
               << "    \"lam3\": " << jac_s.lam3 << ",\n"
               << "    \"T_sm_lin\": " << T_sm_lin << ",\n"
               << "    \"T_sm_nl\": " << T_sm_nl << ",\n"
+              << "    \"T_sm_nl_t_end\": " << t_end_nl_default << ",\n"
+              << "    \"T_sm_nl_by_t_end\": [";
+    for (int i = 0; i < 5; ++i) {
+        if (i) std::cout << ", ";
+        std::cout << "{\"t_end\": " << t_ends_chk[i] << ", \"T_sm_nl\": " << eval_tsm_at_tend(t_ends_chk[i]) << "}";
+    }
+    std::cout << "],\n"
+              << "    \"ode_p3_hit_times\": {\n"
+              << "      \"Tc\": 0.085, \"Tw\": 0.148,\n"
+              << "      \"thresholds\": [0.50, 0.75, 0.90, 0.95, 0.98],\n"
+              << "      \"cold\": [" << hits_ode_c[0] << ", " << hits_ode_c[1] << ", " << hits_ode_c[2] << ", " << hits_ode_c[3] << ", " << hits_ode_c[4] << "],\n"
+              << "      \"warm\": [" << hits_ode_w[0] << ", " << hits_ode_w[1] << ", " << hits_ode_w[2] << ", " << hits_ode_w[3] << ", " << hits_ode_w[4] << "]\n"
+              << "    },\n"
               << "    \"rk4_dt_err\": " << std::max(dt_err_sm, dt_err_w) << ",\n"
               << "    \"strong_cross_vs_0148\": {\"t_l1\": " << tl1_sm << ", \"t_kl\": " << tkl_sm << ", \"t_chi2\": " << tchi_sm << "},\n"
               << "    \"cold005_cross_vs_0148\": {\"t_l1\": " << tl1_w << ", \"t_kl\": " << tkl_w << ", \"t_chi2\": " << tchi_w << "},\n"
@@ -1257,22 +1378,29 @@ int main() {
     }
     std::cout << "\n    ]\n  },\n";
 
-    // ----- MODULE A2: BW-A finite-N coexistence-pinched scaling -----
+    // ----- MODULE A2: BW-A finite-N double-zero window (collapses at N = 26) -----
     BWParams bwa = {{0.0, 0.22, 0.60}, {1.0, 3.0, 30.0}, 0.80,
                     {{0.0, 2.0, 0.8}, {2.0, 0.0, 3.0}, {0.8, 3.0, 0.0}}};
     std::cout << "  \"bwa_fss\": [\n";
-    const int Ns[] = {6, 8, 10, 12, 16, 20, 24};
+    const int Ns[] = {6, 8, 10, 12, 16, 20, 22, 24, 25, 26, 28};
     for (size_t ni = 0; ni < sizeof(Ns) / sizeof(Ns[0]); ++ni) {
         int N = Ns[ni];
         auto sp = solve_bw_finite_N(bwa, N, 0.70);
-        // Find T_sm1 and T_sm2 across [0.02, 0.30]
+        // Find T_sm1 and T_sm2 across [0.04, 0.30] and min a2 near coexistence [0.14, 0.22]
+        // (orientation: v2_sym(N,0,0) > 0, so a2(0.04) > 0 and coexistence dip is negative for N <= 25, positive for N >= 26)
         double z1 = -1.0, z2 = -1.0;
         double prev_T = 0.04;
         ld prev_a = eval_bw_a2(sp, prev_T);
-        for (int k = 1; k <= 160; ++k) {
-            double T0 = 0.04 + 0.26 * k / 160.0;
-            ld a = eval_bw_a2(sp, T0);
-            if (prev_a * a <= 0.0L) {
+        double a2_004 = static_cast<double>(prev_a);
+        double min_coex = 1e300, T_min_coex = -1.0;
+        for (int k = 0; k <= 320; ++k) {
+            double T0 = 0.04 + 0.26 * k / 320.0;
+            ld a = (k == 0 ? prev_a : eval_bw_a2(sp, T0));
+            if (T0 >= 0.14 && T0 <= 0.22 && static_cast<double>(a) < min_coex) {
+                min_coex = static_cast<double>(a);
+                T_min_coex = T0;
+            }
+            if (k > 0 && prev_a * a <= 0.0L) {
                 double lo = prev_T, hi = T0; ld flo = prev_a;
                 for (int it = 0; it < 55; ++it) {
                     double mid = 0.5 * (lo + hi);
@@ -1284,12 +1412,16 @@ int main() {
             }
             prev_T = T0; prev_a = a;
         }
-        double width = (z1 > 0 && z2 > 0) ? (z2 - z1) : -1.0;
-        // Also thermomajorization check for Tc = 0.05 vs Tw = 0.174 (or midpoint between z1, z2)
+        bool has_dz = (z1 > 0.0 && z2 > 0.0);
+        double width = has_dz ? (z2 - z1) : -1.0;
         if (ni > 0) std::cout << ",\n";
         std::cout << "    {\"N\": " << N << ", \"M\": " << sp.M
                   << ", \"N_lam2\": " << (N * static_cast<double>(sp.lam2))
                   << ", \"N_lam3\": " << (N * static_cast<double>(sp.lam3))
+                  << ", \"a2_004\": " << a2_004
+                  << ", \"min_a2_near_coex\": " << min_coex
+                  << ", \"T_min_near_coex\": " << T_min_coex
+                  << ", \"has_double_zero\": " << (has_dz ? "true" : "false")
                   << ", \"T_sm1\": " << z1 << ", \"T_sm2\": " << z2 << ", \"win_width\": " << width
                   << ", \"max_db_err\": " << static_cast<double>(sp.max_db_err)
                   << ", \"max_res\": " << static_cast<double>(sp.max_res)
@@ -1380,11 +1512,11 @@ int main() {
     // ----- MODULE D1: Microscopic BW-S Gillespie CTMC -----
     std::vector<double> mct = {0.0, 2.0, 5.0, 10.0, 20.0, 40.0, 80.0, 140.0, 220.0, 320.0};
     std::vector<double> p2c24, p2w24, p3c24, p3w24, l1c24, l1w24;
-    run_bws_ctmc(bws, 24, 0.085, 0.148, 0.60, 2048, 1357202601ULL, mct, p2c24, p2w24, p3c24, p3w24, l1c24, l1w24);
+    auto fpt24 = run_bws_ctmc(bws, 24, 0.085, 0.148, 0.60, 2048, 1357202601ULL, mct, p2c24, p2w24, p3c24, p3w24, l1c24, l1w24);
     std::vector<double> p2c48, p2w48, p3c48, p3w48, l1c48, l1w48;
-    run_bws_ctmc(bws, 48, 0.085, 0.148, 0.60, 1024, 1357202602ULL, mct, p2c48, p2w48, p3c48, p3w48, l1c48, l1w48);
+    auto fpt48 = run_bws_ctmc(bws, 48, 0.085, 0.148, 0.60, 1024, 1357202602ULL, mct, p2c48, p2w48, p3c48, p3w48, l1c48, l1w48);
     // Exact ODE comparison at same times for N->infty
-    std::vector<double> ode_l1c, ode_l1w, ode_p2c, ode_p2w;
+    std::vector<double> ode_l1c, ode_l1w, ode_p2c, ode_p2w, ode_p3c, ode_p3w;
     {
         auto pc = bw_mf_eq(bws, 0.085), pw = bw_mf_eq(bws, 0.148);
         std::vector<double> piv = {ps_s[0], ps_s[1], ps_s[2]};
@@ -1397,6 +1529,7 @@ int main() {
                 tcur += dt;
             }
             ode_p2c.push_back(pc[1]); ode_p2w.push_back(pw[1]);
+            ode_p3c.push_back(pc[2]); ode_p3w.push_back(pw[2]);
             ode_l1c.push_back(dist_l1({pc[0], pc[1], pc[2]}, piv));
             ode_l1w.push_back(dist_l1({pw[0], pw[1], pw[2]}, piv));
         }
@@ -1406,14 +1539,32 @@ int main() {
         for (size_t i = 0; i < v.size(); ++i) { if (i) std::cout << ", "; std::cout << v[i]; }
         std::cout << "]";
     };
+    auto print_fpt = [](const BwsFptSummary& f) {
+        std::cout << "{\"mfpt_05_c\": " << f.mfpt_05_c << ", \"se_05_c\": " << f.se_05_c
+                  << ", \"mfpt_05_w\": " << f.mfpt_05_w << ", \"se_05_w\": " << f.se_05_w
+                  << ", \"mfpt_075_c\": " << f.mfpt_075_c << ", \"se_075_c\": " << f.se_075_c
+                  << ", \"mfpt_075_w\": " << f.mfpt_075_w << ", \"se_075_w\": " << f.se_075_w
+                  << ", \"mfpt_090_c\": " << f.mfpt_090_c << ", \"se_090_c\": " << f.se_090_c
+                  << ", \"mfpt_090_w\": " << f.mfpt_090_w << ", \"se_090_w\": " << f.se_090_w
+                  << ", \"median_05_c\": " << f.median_05_c << ", \"median_05_w\": " << f.median_05_w
+                  << ", \"surv_05_c_t10\": " << f.surv_05_c_t10 << ", \"surv_05_w_t10\": " << f.surv_05_w_t10
+                  << ", \"surv_05_c_t20\": " << f.surv_05_c_t20 << ", \"surv_05_w_t20\": " << f.surv_05_w_t20
+                  << ", \"surv_05_c_t40\": " << f.surv_05_c_t40 << ", \"surv_05_w_t40\": " << f.surv_05_w_t40
+                  << ", \"censored_090_c\": " << f.censored_090_c << ", \"censored_090_w\": " << f.censored_090_w << "}";
+    };
     std::cout << "  \"mc_bws_ctmc\": {\n"
               << "    \"Tc\": 0.085, \"Tw\": 0.148, \"Tb\": 0.60, \"times\": "; print_vec(mct); std::cout << ",\n"
               << "    \"ode_l1c\": "; print_vec(ode_l1c); std::cout << ", \"ode_l1w\": "; print_vec(ode_l1w); std::cout << ",\n"
               << "    \"ode_p2c\": "; print_vec(ode_p2c); std::cout << ", \"ode_p2w\": "; print_vec(ode_p2w); std::cout << ",\n"
+              << "    \"ode_p3c\": "; print_vec(ode_p3c); std::cout << ", \"ode_p3w\": "; print_vec(ode_p3w); std::cout << ",\n"
               << "    \"N24_traj\": 2048, \"N24_l1c\": "; print_vec(l1c24); std::cout << ", \"N24_l1w\": "; print_vec(l1w24); std::cout << ",\n"
               << "    \"N24_p2c\": "; print_vec(p2c24); std::cout << ", \"N24_p2w\": "; print_vec(p2w24); std::cout << ",\n"
+              << "    \"N24_p3c\": "; print_vec(p3c24); std::cout << ", \"N24_p3w\": "; print_vec(p3w24); std::cout << ",\n"
+              << "    \"N24_fpt\": "; print_fpt(fpt24); std::cout << ",\n"
               << "    \"N48_traj\": 1024, \"N48_l1c\": "; print_vec(l1c48); std::cout << ", \"N48_l1w\": "; print_vec(l1w48); std::cout << ",\n"
-              << "    \"N48_p2c\": "; print_vec(p2c48); std::cout << ", \"N48_p2w\": "; print_vec(p2w48); std::cout << "\n  },\n";
+              << "    \"N48_p2c\": "; print_vec(p2c48); std::cout << ", \"N48_p2w\": "; print_vec(p2w48); std::cout << ",\n"
+              << "    \"N48_p3c\": "; print_vec(p3c48); std::cout << ", \"N48_p3w\": "; print_vec(p3w48); std::cout << ",\n"
+              << "    \"N48_fpt\": "; print_fpt(fpt48); std::cout << "\n  },\n";
 
     // ----- MODULE D2 & D3: 2D 10-state Potts & 2D Blume-Capel -----
     auto p10 = run_2d_potts10(16, 10, 0.50, 0.65, 0.85, 256, 1357202603ULL);

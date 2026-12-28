@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""22 adversarial tamper tests for PC-1357 (every test mutates real data/code/manifest)."""
+"""28 adversarial tamper tests for PC-1357 (every test mutates real data/code/manifest)."""
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -24,14 +25,17 @@ def rebuild_manifest(root: Path) -> None:
     (root / "manifest.json").write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def run_verify(root: Path, flags=None, opt=False):
+def run_verify(root: Path, flags=None, opt=False, env_extra=None):
     cmd = ["python3", "-B"]
     if opt:
         cmd.append("-O")
     cmd.append(str(root / "verify.py"))
     if flags:
         cmd.extend(flags)
-    return subprocess.run(cmd, cwd=str(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(cmd, cwd=str(root), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
 
 
 def edit_json(path: Path, fn):
@@ -43,8 +47,8 @@ def edit_json(path: Path, fn):
 def main():
     tests = []
 
-    def add(name, mutate, expect_substr, flags=None, opt=False, re_manifest=False):
-        tests.append((name, mutate, expect_substr, flags or ["--check-manifest"], opt, re_manifest))
+    def add(name, mutate, expect_substr, flags=None, opt=False, re_manifest=False, env_extra=None):
+        tests.append((name, mutate, expect_substr, flags or ["--check-manifest"], opt, re_manifest, env_extra))
 
     # 1. -O refusal
     add("01_python_O_refused", lambda r: None, "Optimized Python (-O / -OO) is refused", flags=[], opt=True)
@@ -76,10 +80,10 @@ def main():
     add("14_t2_thermomaj_tamper", lambda r: edit_json(r / "data" / "certificates.json", lambda d: d["theorem2_dkl_and_parity"].__setitem__("thermomajorization_005_vs_078", not d["theorem2_dkl_and_parity"]["thermomajorization_005_vs_078"])), "Theorem 2 thermomajorization flag mismatch", re_manifest=True)
     # 15. Theorem 3 BC tricritical beta*J tampered
     add("15_t3_bc_tricrit_tamper", lambda r: edit_json(r / "data" / "certificates.json", lambda d: d["theorem3_canonical_and_bws"].__setitem__("bc_tricritical_beta_J", 4)), "Theorem 3 BC tricritical beta*J must be 3", re_manifest=True)
-    # 16. Theorem 3 BEG k_min tampered
-    add("16_t3_beg_kmin_tamper", lambda r: edit_json(r / "data" / "certificates.json", lambda d: d["theorem3_canonical_and_bws"].__setitem__("beg_k_min_over_J_sympy", "-1/3")), "Theorem 3 BEG Landau k_min must be -1/5", re_manifest=True)
+    # 16. Theorem 3 BEG k_min tampered (must be -1/2, NOT legacy -1/5)
+    add("16_t3_beg_kmin_tamper", lambda r: edit_json(r / "data" / "certificates.json", lambda d: d["theorem3_canonical_and_bws"].__setitem__("beg_k_min_over_J_sympy", "-1/5")), "Theorem 3 BEG Landau k_min must be -1/2", re_manifest=True)
     # 17. Theorem 3 BW-S beta metastability broken
-    add("17_t3_bws_metastab_tamper", lambda r: edit_json(r / "data" / "certificates.json", lambda d: d["theorem3_canonical_and_bws"].__setitem__("bws_arb_min_beta_excess", "-0.01")), "Theorem 3 BW-S beta branch must be strictly metastable", re_manifest=True)
+    add("17_t3_bws_metastab_tamper", lambda r: edit_json(r / "data" / "certificates.json", lambda d: d["theorem3_canonical_and_bws"].__setitem__("bws_arb_min_beta_excess_metastable", "-0.01")), "Theorem 3 BW-S beta branch must be strictly metastable", re_manifest=True)
     # 18. Theorem 4 BW-A N=12 eigenvalue tampered
     add("18_t4_bwa12_eig_tamper", lambda r: edit_json(r / "data" / "cpp_results.json", lambda d: next(x for x in d["bwa_fss"] if x["N"] == 12).__setitem__("N_lam2", -0.12345)), "Theorem 4 SciPy vs C++ BW-A N=12 mismatch", re_manifest=True)
     # 19. Theorem 4 FP monotone No-Go broken
@@ -90,16 +94,28 @@ def main():
     add("21_t5_audit_flag_flip", lambda r: edit_json(r / "data" / "certificates.json", lambda d: d["theorem5_audit"]["checked_by_calculation"][0].__setitem__("discrepancy_detected", False)), "Theorem 5 audit flag mismatch", re_manifest=True)
     # 22. Forbidden .pyc artifact detected
     add("22_pyc_forbidden", lambda r: (r / "stale.pyc").write_bytes(b"pyc"), "forbidden bytecode artifact present")
+    # 23. PYTHONOPTIMIZE=1 refusal
+    add("23_pythonoptimize_refused", lambda r: None, "Optimized Python (-O / -OO) is refused", flags=[], env_extra={"PYTHONOPTIMIZE": "1"})
+    # 24. Theorem 2 signed thermomajorization counterexample flipped
+    add("24_t2_tm_cex_flip", lambda r: edit_json(r / "data" / "certificates.json", lambda d: d["theorem2_dkl_and_parity"]["thermomajorization_signed_counterexample"].__setitem__("weak_holds", True)), "Theorem 2 signed thermomajorization counterexample mismatch", re_manifest=True)
+    # 25. Theorem 3 BW-S spinodal tampered to bogus 1.50
+    add("25_t3_bws_spinodal_tamper", lambda r: edit_json(r / "data" / "certificates.json", lambda d: d["theorem3_canonical_and_bws"].__setitem__("bws_arb_T_sp_beta", "1.50")), "Theorem 3 BW-S beta spinodal out of range", re_manifest=True)
+    # 26. Theorem 3 BW-S saddle barrier replaced with straight-path upper bound
+    add("26_t3_bws_saddle_tamper", lambda r: edit_json(r / "data" / "certificates.json", lambda d: d["theorem3_canonical_and_bws"]["bws_arb_saddle_S1"].__setitem__("df", "0.025")), "Theorem 3 BW-S saddle barrier must lie strictly below straight-path upper bound", re_manifest=True)
+    # 27. Theorem 3 BW-S exact N=24 MFPT tampered
+    add("27_t3_bws_mfpt_tamper", lambda r: edit_json(r / "data" / "certificates.json", lambda d: d["theorem3_canonical_and_bws"]["bws_exact_mfpt"]["N24"]["thresholds"]["p3>=0.50"].__setitem__("mfpt_w", 3.0)), "Theorem 3 BW-S N=24 MFPT mismatch", re_manifest=True)
+    # 28. Theorem 4 BW-A N=26 collapse flipped
+    add("28_t4_bwa26_collapse_flip", lambda r: edit_json(r / "data" / "cpp_results.json", lambda d: next(x for x in d["bwa_fss"] if x["N"] == 26).__setitem__("has_double_zero", True)), "Theorem 4 BW-A N=26 double zero must collapse", re_manifest=True)
 
     passed = 0
-    for name, mutate, expect_substr, flags, opt, re_manifest in tests:
+    for name, mutate, expect_substr, flags, opt, re_manifest, env_extra in tests:
         with tempfile.TemporaryDirectory(prefix=f"pc1357_t_{name}_") as td:
             root = Path(td) / "repo"
             shutil.copytree(REPO, root, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
             mutate(root)
             if re_manifest:
                 rebuild_manifest(root)
-            res = run_verify(root, flags=flags, opt=opt)
+            res = run_verify(root, flags=flags, opt=opt, env_extra=env_extra)
             if res.returncode == 0:
                 print(f"FAIL {name}: unexpectedly exited 0")
                 sys.exit(1)

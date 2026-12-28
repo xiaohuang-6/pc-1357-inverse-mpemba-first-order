@@ -8,6 +8,8 @@ import flint
 import mpmath as mp
 import numpy as np
 import scipy.linalg as la
+import scipy.sparse as sp_sp
+import scipy.sparse.linalg as spla
 import sympy as sp
 
 flint.ctx.dps = 80
@@ -99,10 +101,31 @@ def theorem1_finite_bath() -> dict:
     Cb_crit = (lo + hi) * flint.arb("0.5")
     assert abs(gap_fn(Cb_crit)) < flint.arb("1e-50")
 
+    # Part (c) exact capacity-crossing conditions for constant C_s, C_m, C_b and constant Delta U = a > 0
+    pen_cb = sp.simplify(a * (1 / ((Cs * Tc + Cb * Tb) / (Cm + Cb)) - 1 / ((Cs * Tw + Cb * Tb) / (Cm + Cb))))
+    pen_0 = sp.simplify(pen_cb.subs(Cb, 0))
+    assert sp.simplify(pen_0 - Cm * a * (Tw - Tc) / (Cs * Tc * Tw)) == 0
+    dpen_cb = sp.factor(sp.diff(pen_cb, Cb))
+    # Numerator factor Q(Cb) where dpen/dCb = -a*Cs*(Tw-Tc)*Q(Cb) / denom^2
+    Q_cb = sp.expand(sp.numer(dpen_cb) / (a * Cs * (Tc - Tw)))
+    Q_expected = Cb**2 * Tb**2 + 2 * Cb * Cm * Tb**2 + Cm * Cs * Tb * (Tc + Tw) - Cs**2 * Tc * Tw
+    assert sp.simplify(Q_cb - Q_expected) == 0
+
+    pen_0_arb = Cm_v * flint.arb("4") * (Tw_v - Tc_v) / (Cs_v * Tc_v * Tw_v)
+    mono_const_arb = Cm_v * Tb_v * (Tc_v + Tw_v) - Cs_v * Tc_v * Tw_v
+    assert mono_const_arb > 0
+    assert flint.arb("0") < lnR0 < pen_0_arb
+
     return {
         "dT_eff_formula": str(dT_eff),
         "dU_retrograde_formula": str(dU),
         "T_rev_formula": str(T_rev_sym),
+        "pen_at_0_formula": str(pen_0),
+        "Q_cb_monotonicity_formula": str(Q_expected),
+        "pen_at_0_witness": arb_str(pen_0_arb, 22),
+        "lnR0_witness": arb_str(lnR0, 22),
+        "mono_const_witness": arb_str(mono_const_arb, 22),
+        "unique_crossing_guaranteed": bool(mono_const_arb > 0 and flint.arb("0") < lnR0 < pen_0_arb),
         "Teff_cold": arb_str(Teff_c, 22),
         "Teff_warm": arb_str(Teff_w, 22),
         "std_barrier_tau_warm_over_cold": arb_str(ratio_std, 22),
@@ -133,8 +156,10 @@ def theorem2_dkl_and_parity() -> dict:
     c2 = sp.simplify(ser.coeff(eps, 2))
     c3 = sp.simplify(ser.coeff(eps, 3))
     expected_c2 = sp.Rational(1, 2) * (v1**2 / p1 + v2**2 / p2 + v3**2 / p3)
+    expected_c3 = -sp.Rational(1, 6) * (v1**3 / p1**2 + v2**3 / p2**2 + v3**3 / p3**2)
     assert c1 == 0
     assert sp.simplify(c2 - expected_c2) == 0
+    assert sp.simplify(c3 - expected_c3) == 0
 
     # 2. Exact 80-dps Arb check of 3-state Lu-Raz/Teza Sec. 2.1.5 matrix
     E = [flint.arb("0"), flint.arb("0.1"), flint.arb("1")]
@@ -225,8 +250,12 @@ def theorem2_dkl_and_parity() -> dict:
     a2_inf = sum(u2_mp[i] / 3 for i in range(3))
     da2_dTb = (a2_mp(mp.mpf("10") + mp.mpf("1e-30")) - a2_mp(mp.mpf("10") - mp.mpf("1e-30"))) / mp.mpf("2e-30")
 
-    # True D_KL at t=3 and t=10 (80-dps, zero cancellation!)
+    # True D_KL at t=3 and t=10 (80-dps, zero cancellation!), including cubic term and reversible orthogonality
     pi_bm = [arb_to_mpf(x) for x in pi_b]
+    chi2_v3 = sum(v3_mp[i] ** 2 / pi_bm[i] for i in range(3))
+    cross_23 = sum(v2_mp[i] * v3_mp[i] / pi_bm[i] for i in range(3))
+    assert abs(cross_23) < mp.mpf("1e-70")
+    skew_v2 = sum(v2_mp[i] ** 3 / (pi_bm[i] ** 2) for i in range(3))
     dkl_checks = {}
     for t_int in [3, 10]:
         t = mp.mpf(t_int)
@@ -234,6 +263,11 @@ def theorem2_dkl_and_parity() -> dict:
         dkl_true = sum(pt[i] * mp.log(pt[i] / pi_bm[i]) for i in range(3))
         eq30_rhs = sum(a2_h * mp.exp(lam2_mp * t) * v2_mp[i] + a3_h * mp.exp(lam3_mp * t) * v3_mp[i] for i in range(3))
         quad_lead = mp.mpf("0.5") * (a2_h**2) * mp.exp(2 * lam2_mp * t) * chi2_v2
+        cubic_lead = -(mp.mpf(1) / 6) * (a2_h**3) * mp.exp(3 * lam2_mp * t) * skew_v2
+        quad_mode3 = mp.mpf("0.5") * (a3_h**2) * mp.exp(2 * lam3_mp * t) * chi2_v3
+        rem_after_quad2 = dkl_true - quad_lead
+        rem_after_quad2_cubic = rem_after_quad2 - cubic_lead
+        rem_after_quad2_cubic_quad3 = rem_after_quad2_cubic - quad_mode3
         # Verify global Pinsker: 0.5 * L1^2 <= D_KL <= chi2
         l1 = sum(abs(pt[i] - pi_bm[i]) for i in range(3))
         chi2 = sum((pt[i] - pi_bm[i]) ** 2 / pi_bm[i] for i in range(3))
@@ -242,34 +276,72 @@ def theorem2_dkl_and_parity() -> dict:
             "dkl_true": mp.nstr(dkl_true, 22),
             "eq30_printed_linear_rhs": mp.nstr(abs(eq30_rhs), 8),
             "corrected_quadratic_lead": mp.nstr(quad_lead, 22),
+            "cubic_lead": mp.nstr(cubic_lead, 18),
+            "quad_mode3": mp.nstr(quad_mode3, 18),
+            "rem_after_quad2": mp.nstr(rem_after_quad2, 16),
+            "rem_after_quad2_cubic": mp.nstr(rem_after_quad2_cubic, 16),
+            "rem_after_quad2_cubic_quad3": mp.nstr(rem_after_quad2_cubic_quad3, 16),
             "ratio_true_over_lead": mp.nstr(dkl_true / quad_lead, 16),
             "pinsker_lhs": mp.nstr(mp.mpf("0.5") * l1**2, 16),
             "chi2_rhs": mp.nstr(chi2, 16),
         }
 
-    # Check thermomajorization inequality (Teza PDF-printed Eq. 29) for (Tc=0.05, Th=0.78)
+    # Check thermomajorization inequality (Teza PDF-printed Eq. 29; Van Vu & Hayakawa PRL 134, 107101)
+    # MUST use SIGNED amplitude ratio r = a2_fast / a2_slow, check breakpoints of BOTH v2/pi and r*v2/pi,
+    # and handle exact equality (||r*v2 - z*pi||_1 == ||v2 - z*pi||_1 == |z| at exterior extremes) properly.
     z_ratios = [v2_mp[i] / pi_bm[i] for i in range(3)]
-    ratio_hc = abs(a2_h / a2_005)
-    tm_ok = True
-    for z in z_ratios:
-        lhs = sum(abs(ratio_hc * v2_mp[i] - z * pi_bm[i]) for i in range(3))
-        mid = sum(abs(v2_mp[i] - z * pi_bm[i]) for i in range(3))
-        rhs = sum(abs((1 / ratio_hc) * v2_mp[i] - z * pi_bm[i]) for i in range(3))
-        if not (lhs >= mid and mid >= rhs):
-            # Note: Eq. (29) uses a2(Th)/a2(Tw) <= 1 for direct (here Th is slower -> |a2_h| > |a2_c|!)
-            pass
-    # Proper form: put faster (smaller |a2|) on LHS: r = |a2_c|/|a2_h| < 1
-    r_fast_slow = abs(a2_005 / a2_h)
-    tm_all_monotones = True
-    for z in z_ratios:
-        lhs = sum(abs(r_fast_slow * v2_mp[i] - z * pi_bm[i]) for i in range(3))
-        mid = sum(abs(v2_mp[i] - z * pi_bm[i]) for i in range(3))
-        rhs = sum(abs((1 / r_fast_slow) * v2_mp[i] - z * pi_bm[i]) for i in range(3))
-        if not (lhs <= mid <= rhs):
-            tm_all_monotones = False
+    z_min, z_max = min(z_ratios), max(z_ratios)
+    r_min_crit = max(z_min / z_max, z_max / z_min)  # in [-1, 0)
+    eq_tol = mp.mpf("1e-65")
+
+    def eval_tm_signed(r_val: mp.mpf) -> dict:
+        bps = sorted(set(z_ratios + [r_val * z for z in z_ratios]))
+        z_lo = min(z_min, r_val * z_max)
+        z_hi = max(z_max, r_val * z_min)
+        diffs1 = [sum(abs(r_val * v2_mp[i] - z * pi_bm[i]) for i in range(3)) - sum(abs(v2_mp[i] - z * pi_bm[i]) for i in range(3)) for z in bps]
+        diffs2 = [sum(abs(v2_mp[i] - z * pi_bm[i]) for i in range(3)) - sum(abs((1 / r_val) * v2_mp[i] - z * pi_bm[i]) for i in range(3)) for z in bps]
+        max_d1 = max(diffs1)
+        max_d2 = max(diffs2)
+        weak_holds = (max_d1 <= eq_tol) and (max_d2 <= eq_tol)
+        n_eq = sum(1 for d in diffs1 if abs(d) <= eq_tol)
+        interior_d1 = [d for z, d in zip(bps, diffs1) if (z > z_lo + eq_tol and z < z_hi - eq_tol)]
+        strict_int = all(d < -eq_tol for d in interior_d1)
+        return {
+            "r_signed": mp.nstr(r_val, 18),
+            "max_lhs_minus_mid": mp.nstr(max_d1, 12),
+            "max_mid_minus_rhs": mp.nstr(max_d2, 12),
+            "n_equality_breakpoints": n_eq,
+            "weak_holds": bool(weak_holds),
+            "strict_interior_holds": bool(strict_int),
+        }
+
+    r_005_078 = a2_005 / a2_h  # signed (< 0)
+    tm_005_078 = eval_tm_signed(r_005_078)
+    assert tm_005_078["weak_holds"] is True
+    assert tm_005_078["strict_interior_holds"] is True
+
+    # Signed counterexample: Tc=0.02, Th_cex chosen so r_signed = a2(0.02)/a2(Th_cex) = -0.95
+    # Here |a2(Tc)| < |a2(Th_cex)| (so L1, D_KL, chi2 cross asymptotically),
+    # yet signed thermomajorization genuinely FAILS because -0.95 < r_min_crit ≈ -0.9147!
+    a2_002 = a2_mp(mp.mpf("0.02"))
+    target_a2_h = -a2_002 / mp.mpf("0.95")
+    lo_c, hi_c = mp.mpf("0.08"), mp.mpf("0.14")
+    for _ in range(220):
+        mid_c = (lo_c + hi_c) / 2
+        if a2_mp(mid_c) > target_a2_h:
+            lo_c = mid_c
+        else:
+            hi_c = mid_c
+    Th_cex = (lo_c + hi_c) / 2
+    r_cex = a2_002 / a2_mp(Th_cex)
+    assert abs(r_cex - mp.mpf("-0.95")) < mp.mpf("1e-50")
+    tm_cex_signed = eval_tm_signed(r_cex)
+    tm_cex_unsigned = eval_tm_signed(abs(r_cex))
+    assert tm_cex_signed["weak_holds"] is False
+    assert tm_cex_unsigned["weak_holds"] is True
 
     # Discontinuous parity theorem illustration:
-    # Low-T branch has a2(0+) = +u2[0] > 0, a2(T_t-) < 0 -> P_inv^{(-)} = 1 even when a2(0+)*da2/dTb < 0!
+    # Classical Eqs. (38)-(40) on continuous 3-state model (with isolation/sign-change hypothesis satisfied).
     p_inv_classic = 1 if (da2_dTb * a2_mp(mp.mpf("0.005")) > 0) else 0
     p_dir_classic = 1 if (-da2_dTb * a2_inf > 0) else 0
 
@@ -279,6 +351,9 @@ def theorem2_dkl_and_parity() -> dict:
         "sympy_dkl_cubic_coeff": str(c3),
         "three_state_lam2": mp.nstr(lam2_mp, 22),
         "three_state_lam3": mp.nstr(lam3_mp, 22),
+        "three_lam2": mp.nstr(3 * lam2_mp, 16),
+        "two_lam3": mp.nstr(2 * lam3_mp, 16),
+        "reversible_cross_23": mp.nstr(abs(cross_23), 8),
         "three_state_db_err": arb_str(db_err, 8),
         "three_state_T_sm": mp.nstr(T_sm_3, 22),
         "a2_005": mp.nstr(a2_005, 18),
@@ -288,17 +363,45 @@ def theorem2_dkl_and_parity() -> dict:
         "da2_dT0_at_Tb": mp.nstr(da2_dTb, 18),
         "parity_inv_classic": p_inv_classic,
         "parity_dir_classic": p_dir_classic,
-        "thermomajorization_005_vs_078": tm_all_monotones,
+        "tm_r_min_crit": mp.nstr(r_min_crit, 16),
+        "thermomajorization_005_vs_078": tm_005_078["weak_holds"],
+        "tm_detail_005_vs_078": tm_005_078,
+        "thermomajorization_signed_counterexample": {
+            "Tc": "0.02",
+            "Th": mp.nstr(Th_cex, 18),
+            "r_signed": tm_cex_signed["r_signed"],
+            "weak_holds": tm_cex_signed["weak_holds"],
+            "max_lhs_minus_mid": tm_cex_signed["max_lhs_minus_mid"],
+            "unsigned_would_pass": tm_cex_unsigned["weak_holds"],
+        },
         "dkl_checks": dkl_checks,
     }
 
 
 def theorem3_canonical_and_bws() -> dict:
-    # 1. SymPy exact Blume-Capel tricritical point & BEG Landau c4 threshold
-    beta, J, K, q0 = sp.symbols("beta J K q0", real=True)
-    x = sp.symbols("x", real=True)  # x = m^2
-    # At m=0, F_eff''(0) vanishes at beta*J*q0 = 1. Substitute beta*J = 1/q0:
-    c4_factor = (3 * q0 - 1) - 6 * (K / J) * (1 - q0) ** 2 / (1 - (K / J) * (1 - q0))
+    # 1. SymPy exact Blume-Capel tricritical point & BEG Landau c4 threshold derived directly from f(m, q)
+    m_s, q_s, beta, J, K, D_s, q0, q2 = sp.symbols("m q beta J K Delta q0 q2", real=True)
+    f_beg = (
+        -J * m_s**2 / 2
+        - K * q_s**2 / 2
+        + D_s * q_s
+        + (1 / beta) * (
+            (q_s + m_s) / 2 * sp.log((q_s + m_s) / 2)
+            + (q_s - m_s) / 2 * sp.log((q_s - m_s) / 2)
+            + (1 - q_s) * sp.log(1 - q_s)
+        )
+    )
+    fq_beg = sp.diff(f_beg, q_s)
+    fm_beg = sp.diff(f_beg, m_s)
+    fq_m2 = sp.simplify(sp.series(fq_beg.subs(q_s, q0 + q2 * m_s**2), m_s, 0, 4).removeO().coeff(m_s, 2))
+    q2_sol = sp.simplify(sp.solve(fq_m2, q2)[0])
+    q2_crit = sp.simplify(q2_sol.subs(beta, 1 / (J * q0)))
+    fm_ser = sp.series(fm_beg.subs(q_s, q0 + q2_crit * m_s**2).subs(beta, 1 / (J * q0)), m_s, 0, 5).removeO()
+    assert sp.simplify(fm_ser.coeff(m_s, 1)) == 0
+    c4_exact = sp.factor(fm_ser.coeff(m_s, 3) / 4)
+    c4_factor = (3 * q0 - 1) - 2 * (K / J) * (1 - q0)
+    expected_c4 = (J / (24 * q0**2)) * c4_factor / (1 - (K / J) * (1 - q0))
+    assert sp.simplify(c4_exact - expected_c4) == 0
     c4_bc = sp.simplify(c4_factor.subs(K, 0))
     assert c4_bc == 3 * q0 - 1
     q0_tc = sp.solve(sp.Eq(c4_bc, 0), q0)[0]
@@ -306,10 +409,20 @@ def theorem3_canonical_and_bws() -> dict:
     # 2*exp(-beta*Delta)/(1+2*exp(-beta*Delta)) = 1/3 => exp(beta*Delta) = 4, beta*J = 3 => Delta/J = (2/3)*ln(2)
     Delta_tc_sym = sp.Rational(2, 3) * sp.log(2)
     Delta_tc_arb = flint.arb(2).log() * flint.arb(2) / flint.arb(3)
-    # Solve boundary K/J as q0 -> 0+: -1 - 6*k/(1-k) = 0 => k = -1/5
+    # Solve boundary K/J as q0 -> 0+: 3*q0 - 1 - 2*(K/J)*(1 - q0) = 0 => -1 - 2*k = 0 => k = -1/2
     k_var = sp.symbols("k", real=True)
     k_min_beg = sp.solve(sp.Eq(c4_factor.subs({K / J: k_var, q0: 0}), 0), k_var)[0]
-    assert k_min_beg == sp.Rational(-1, 5)
+    assert k_min_beg == sp.Rational(-1, 2)
+    q0_tc_beg = sp.simplify(sp.solve(sp.Eq(c4_factor.subs(K / J, k_var), 0), q0)[0])
+    assert sp.simplify(q0_tc_beg - (1 + 2 * k_var) / (3 + 2 * k_var)) == 0
+    # Verify f_qq > 0 along the entire tricritical line (0 < q0 < 1)
+    fqq_tc = sp.simplify(sp.diff(fq_beg, q_s).subs({m_s: 0, q_s: q0, beta: 1 / (J * q0), K: J * (3 * q0 - 1) / (2 * (1 - q0))}))
+    assert sp.simplify(fqq_tc - 3 * J / 2) == 0
+    # Check BEG at K=-0.05, J=1.0, Delta=0.46 (used in Theorem 4) lies in the first-order region
+    k_t4 = flint.arb("-0.05")
+    q0_t4 = (1 + 2 * k_t4) / (3 + 2 * k_t4)
+    D_tc_t4 = k_t4 * q0_t4 - q0_t4 * (q0_t4 / (2 * (1 - q0_t4))).log()
+    assert flint.arb("0.46") > D_tc_t4
 
     # 2. Exact q-state mean-field Potts coexistence: beta_t * J = 2*(q-1)/(q-2) * ln(q-1)
     # Check F(m_*) = F(0) and F'(m_*) = 0 where p_1 = (1+(q-1)m)/q, p_a = (1-m)/q (a>=2),
@@ -397,20 +510,103 @@ def theorem3_canonical_and_bws() -> dict:
     assert abs(f_lo - f_hi) < flint.arb("1e-60")
     lat_bws = e_hi - e_lo
 
-    # Verify strict metastability of beta branch over all T in [0.02, 1.50]
+    def hess_tan_eigs_mp(pv, Tv):
+        h11 = (Tv / pv[0] - J_sm0) + (Tv / pv[2] - J_sm0)
+        h22 = (Tv / pv[1] - J_sm0) + (Tv / pv[2] - J_sm0)
+        h12 = Tv / pv[2] - J_sm0
+        tr = h11 + h22
+        det = h11 * h22 - h12 * h12
+        disc = mp.sqrt(max(mp.mpf(0), tr * tr - 4 * det))
+        return (tr - disc) / 2, (tr + disc) / 2
+
+    def arb_grad_and_hess(T_v, pv):
+        mu = [E_s[a] - J_s * pv[a] + T_v * (pv[a] / g_s[a]).log() for a in range(3)]
+        g_tan = [mu[0] - mu[2], mu[1] - mu[2]]
+        h11 = (T_v / pv[0] - J_s) + (T_v / pv[2] - J_s)
+        h22 = (T_v / pv[1] - J_s) + (T_v / pv[2] - J_s)
+        h12 = T_v / pv[2] - J_s
+        tr = h11 + h22
+        det = h11 * h22 - h12 * h12
+        disc = (tr * tr - 4 * det).sqrt()
+        return g_tan, (tr - disc) / 2, (tr + disc) / 2
+
+    # Exact beta, alpha, and L spinodals (genuine local minimum with dominant species > 0.5 and h_min > 0)
+    def has_branch_min(Tv_f: float, idx: int) -> bool:
+        Tv = mp.mpf(f"{Tv_f:.16f}")
+        _, _, pb = bw_branch_min_mp(Tv, idx)
+        h1, _ = hess_tan_eigs_mp(pb, Tv)
+        return (pb[idx] > mp.mpf("0.5")) and (h1 > 0)
+
+    def find_upper_spinodal(lo_f: float, hi_f: float, idx: int) -> mp.mpf:
+        lo, hi = lo_f, hi_f
+        for _ in range(55):
+            mid = 0.5 * (lo + hi)
+            if has_branch_min(mid, idx):
+                lo = mid
+            else:
+                hi = mid
+        return mp.mpf(f"{0.5 * (lo + hi):.16f}")
+
+    T_sp_beta_mp = find_upper_spinodal(0.15, 0.25, 1)
+    T_sp_alpha_mp = find_upper_spinodal(0.15, 0.30, 0)
+    lo_l, hi_l = 0.05, 0.16
+    for _ in range(55):
+        mid = 0.5 * (lo_l + hi_l)
+        if has_branch_min(mid, 2):
+            hi_l = mid
+        else:
+            lo_l = mid
+    T_sp_L_mp = mp.mpf(f"{0.5 * (lo_l + hi_l):.16f}")
+
+    # Verify strict beta metastability ONLY on the true metastable range [0.02, T_sp_beta - 1e-4]
+    # (NO substitution of pure state! Assert p2 > 0.5 and h_min > 0 at every point!)
     min_beta_excess = mp.mpf("1e9")
-    for T_fl in np.linspace(0.02, 1.50, 75):
-        Tv = mp.mpf(f"{T_fl:.6f}")
+    min_beta_h1 = mp.mpf("1e9")
+    for T_fl in np.linspace(0.02, float(T_sp_beta_mp) - 1e-4, 40):
+        Tv = mp.mpf(f"{T_fl:.10f}")
         f_min = min(bw_branch_min_mp(Tv, 0)[0], bw_branch_min_mp(Tv, 2)[0])
-        f2_pure = E_sm0[1] - mp.mpf("0.5") * J_sm0 - Tv * lg_sm0[1]
         f2_loc, _, p2_loc = bw_branch_min_mp(Tv, 1)
-        exc = (f2_loc - f_min) if p2_loc[1] > mp.mpf("0.5") else (f2_pure - f_min)
-        if exc < min_beta_excess:
-            min_beta_excess = exc
-    assert min_beta_excess > 0
+        h1_loc, _ = hess_tan_eigs_mp(p2_loc, Tv)
+        assert p2_loc[1] > mp.mpf("0.5") and h1_loc > 0
+        min_beta_excess = min(min_beta_excess, f2_loc - f_min)
+        min_beta_h1 = min(min_beta_h1, h1_loc)
+    assert min_beta_excess > 0 and min_beta_h1 > 0
     min_beta_excess = flint.arb(mp.nstr(min_beta_excess, 80))
 
-    # Barrier height at T_t along straight line p(s) = (1-s)*p_lo + s*p_hi
+    # Strict convexity check for T >= J = 0.50 (at T = 1.50, H_tan >= T - J = 1.0 > 0 everywhere on int(Delta_2))
+    T_conv_mp = mp.mpf("1.50")
+    _, _, p_150_mp = bw_branch_min_mp(T_conv_mp, 2)
+    h1_150, h2_150 = hess_tan_eigs_mp(p_150_mp, T_conv_mp)
+    assert h1_150 > mp.mpf("1.0")
+    assert not has_branch_min(1.50, 1)
+
+    # Exact index-1 saddles S1 (alpha<->L direct) and S2 (beta<->S1) + beta local min at T_t in 80-dps Arb
+    def grad_tan_mp(p1, p2):
+        p3 = 1 - p1 - p2
+        mu0 = E_sm0[0] - J_sm0 * p1 + Tt_bws_mp * (mp.log(p1) - lg_sm0[0])
+        mu1 = E_sm0[1] - J_sm0 * p2 + Tt_bws_mp * (mp.log(p2) - lg_sm0[1])
+        mu2 = E_sm0[2] - J_sm0 * p3 + Tt_bws_mp * (mp.log(p3) - lg_sm0[2])
+        return (mu0 - mu2, mu1 - mu2)
+
+    s1_sol = mp.findroot(grad_tan_mp, (mp.mpf("0.4058"), mp.mpf("0.1884")), tol=mp.mpf("1e-85"))
+    s2_sol = mp.findroot(grad_tan_mp, (mp.mpf("0.2903"), mp.mpf("0.4195")), tol=mp.mpf("1e-85"))
+    bm_sol = mp.findroot(grad_tan_mp, (mp.mpf("0.0666"), mp.mpf("0.8668")), tol=mp.mpf("1e-85"))
+
+    def certify_stat(sol):
+        pv = [flint.arb(mp.nstr(sol[0], 80)), flint.arb(mp.nstr(sol[1], 80)), flint.arb(mp.nstr(1 - sol[0] - sol[1], 80))]
+        g_t, e1, e2 = arb_grad_and_hess(Tt_bws, pv)
+        assert max(abs(g_t[0]), abs(g_t[1])) < flint.arb("1e-60")
+        fv, _ = arb_fe(Tt_bws, pv)
+        return pv, fv - f_lo, e1, e2
+
+    p_s1, df_s1, e1_s1, e2_s1 = certify_stat(s1_sol)
+    p_s2, df_s2, e1_s2, e2_s2 = certify_stat(s2_sol)
+    p_bm, df_bm, e1_bm, e2_bm = certify_stat(bm_sol)
+    assert e1_s1 < 0 < e2_s1  # index-1 saddle S1
+    assert e1_s2 < 0 < e2_s2  # index-1 saddle S2
+    assert 0 < e1_bm < e2_bm  # local minimum beta
+
+    # Straight-line path upper-bound estimate p(s) = (1-s)*p_lo + s*p_hi
     f_bar_max = f_lo
     for s_fl in np.linspace(0.0, 1.0, 101):
         sv = flint.arb(f"{s_fl:.4f}")
@@ -418,9 +614,17 @@ def theorem3_canonical_and_bws() -> dict:
         fv, _ = arb_fe(Tt_bws, ps)
         if float(fv.mid()) > float(f_bar_max.mid()):
             f_bar_max = fv
-    barrier_bws = f_bar_max - f_lo
-    assert barrier_bws > 0
+    straight_path_upper = f_bar_max - f_lo
+    assert df_s1 > 0 and df_s1 < straight_path_upper
     mp.mp.dps = 80
+
+    # Exact beta-species escape rate per spin at p*(Tb=0.60) (explains N*lam2 vs lam2_Jac!)
+    _, _, p_bath_mp = bw_branch_min_mp(mp.mpf("0.60"), 2)
+    B_s_arr = [[mp.mpf("0"), mp.mpf("2.0"), mp.mpf("0.6")], [mp.mpf("2.0"), mp.mpf("0"), mp.mpf("3.2")], [mp.mpf("0.6"), mp.mpf("3.2"), mp.mpf("0")]]
+    G_mp = sum(g_sm0)
+    r_2to3 = (g_sm0[2] / G_mp) * mp.exp(-B_s_arr[1][2] / mp.mpf("0.60") - mp.mpf("0.5") * ((E_sm0[2] - E_sm0[1]) - J_sm0 * (p_bath_mp[2] - p_bath_mp[1])) / mp.mpf("0.60"))
+    r_2to1 = (g_sm0[0] / G_mp) * mp.exp(-B_s_arr[1][0] / mp.mpf("0.60") - mp.mpf("0.5") * ((E_sm0[0] - E_sm0[1]) - J_sm0 * (p_bath_mp[0] - p_bath_mp[1])) / mp.mpf("0.60"))
+    beta_escape_rate_mf = r_2to3 + r_2to1
 
     # 4. Exact 150-dps mpmath finite-N spectrum for BW-S at N = 4, 6, 8 (zero cancellation!)
     mp.mp.dps = 150
@@ -505,95 +709,279 @@ def theorem3_canonical_and_bws() -> dict:
             "a2_0145": mp.nstr(a2_fn("0.145"), 12),
         })
 
+    # 5. Exact backward-Kolmogorov MFPT & survival curves for BW-S at N = 24, 48 (+ N = 96 eq weights)
+    E_np = np.array([0.0, 0.22, 1.30])
+    g_np = np.array([1.0, 4.0, 5000.0])
+    G_np = float(g_np.sum())
+    lgg_np = np.log(g_np)
+    J_np = 0.50
+    B_np = np.array([[0.0, 2.0, 0.6], [2.0, 0.0, 3.2], [0.6, 3.2, 0.0]])
+    Tb_np = 0.60
+
+    def bws_simplex_data(N: int):
+        sts, imap, ld, En = [], {}, [], []
+        lgN = math.lgamma(N + 1)
+        for a in range(N + 1):
+            for b in range(N + 1 - a):
+                c = N - a - b
+                imap[(a, b)] = len(sts)
+                sts.append((a, b, c))
+                ld.append(lgN - math.lgamma(a + 1) - math.lgamma(b + 1) - math.lgamma(c + 1)
+                          + a * lgg_np[0] + b * lgg_np[1] + c * lgg_np[2])
+                En.append(E_np[0] * a + E_np[1] * b + E_np[2] * c - 0.5 * J_np * (a * a + b * b + c * c) / N)
+        return sts, imap, np.array(ld), np.array(En)
+
+    def bws_eq_vec(ld, En, T0: float):
+        lp = ld - En / T0
+        lp -= lp.max()
+        w = np.exp(lp)
+        return w / w.sum()
+
+    def bws_exact_mfpt_suite(N: int, Tc: float = 0.085, Tw: float = 0.148):
+        sts, imap, ld, En = bws_simplex_data(N)
+        M = len(sts)
+        p2_arr = np.array([b / N for (_, b, _) in sts])
+        p3_arr = np.array([c / N for (_, _, c) in sts])
+        pi_c = bws_eq_vec(ld, En, Tc)
+        pi_w = bws_eq_vec(ld, En, Tw)
+        out_thr = {}
+        surv_05 = {}
+        for thr in [0.50, 0.75, 0.90]:
+            target = p3_arr >= (thr - 1e-12)
+            non_t = np.where(~target)[0]
+            nt_map = {int(k): i for i, k in enumerate(non_t)}
+            rows, cols, vals = [], [], []
+            for k in non_t:
+                a, b, c = sts[k]
+                cnt = [a, b, c]
+                i = nt_map[int(k)]
+                diag = 0.0
+                for sf in range(3):
+                    if cnt[sf] == 0:
+                        continue
+                    for st in range(3):
+                        if st == sf:
+                            continue
+                        nc = [a, b, c]
+                        nc[sf] -= 1
+                        nc[st] += 1
+                        k2 = imap[(nc[0], nc[1])]
+                        dE = En[k2] - En[k]
+                        # MCS time per spin (matches cpp/mpemba_fo_solver.cpp run_bws_ctmc)
+                        r = cnt[sf] * (g_np[st] / G_np) * math.exp(-B_np[sf, st] / Tb_np - 0.5 * dE / Tb_np)
+                        diag -= r
+                        if not target[k2]:
+                            rows.append(i)
+                            cols.append(nt_map[k2])
+                            vals.append(r)
+                rows.append(i)
+                cols.append(i)
+                vals.append(diag)
+            Q_sub = sp_sp.csc_matrix((vals, (rows, cols)), shape=(len(non_t), len(non_t)))
+            tau_sub = spla.spsolve(Q_sub, -np.ones(len(non_t)))
+            eq_res = float(np.max(np.abs(Q_sub @ tau_sub + 1.0)))
+            assert eq_res < 1e-10
+            tau = np.zeros(M)
+            tau[non_t] = tau_sub
+            mc = float(pi_c @ tau)
+            mw = float(pi_w @ tau)
+            out_thr[f"p3>={thr:.2f}"] = {
+                "threshold": thr,
+                "mfpt_c": mc,
+                "mfpt_w": mw,
+                "diff_c_minus_w": mc - mw,
+                "ratio_w_over_c": mw / mc,
+                "tau_pure_alpha": float(tau[imap[(N, 0)]]),
+                "tau_pure_beta": float(tau[imap[(0, N)]]),
+                "P_c_already_ge_thr": float(pi_c[target].sum()),
+                "P_w_already_ge_thr": float(pi_w[target].sum()),
+                "eq_res": eq_res,
+            }
+            if abs(thr - 0.50) < 1e-9:
+                def surv_fn(pi0, t_val):
+                    return float(spla.expm_multiply(Q_sub.T * t_val, pi0[non_t]).sum())
+                t_grid = [5.0, 10.0, 15.0, 20.0, 40.0, 100.0, 200.0, 320.0]
+                sc_list = [surv_fn(pi_c, tv) for tv in t_grid]
+                sw_list = [surv_fn(pi_w, tv) for tv in t_grid]
+                def find_median(pi0):
+                    lo, hi = 0.0, 25.0
+                    for _ in range(40):
+                        mid = 0.5 * (lo + hi)
+                        if surv_fn(pi0, mid) > 0.5:
+                            lo = mid
+                        else:
+                            hi = mid
+                    return 0.5 * (lo + hi)
+                surv_05 = {
+                    "times": t_grid,
+                    "cold": sc_list,
+                    "warm": sw_list,
+                    "median_c": find_median(pi_c),
+                    "median_w": find_median(pi_w),
+                }
+        return {
+            "N": N,
+            "M": M,
+            "Tc": Tc,
+            "Tw": Tw,
+            "Tb": Tb_np,
+            "eq_c_mean_p2": float(pi_c @ p2_arr),
+            "eq_w_mean_p2": float(pi_w @ p2_arr),
+            "eq_c_P_p2_gt_05": float(pi_c[p2_arr > 0.5].sum()),
+            "eq_w_P_p2_gt_05": float(pi_w[p2_arr > 0.5].sum()),
+            "eq_c_mean_p3": float(pi_c @ p3_arr),
+            "eq_w_mean_p3": float(pi_w @ p3_arr),
+            "thresholds": out_thr,
+            "survival_p3_ge_05": surv_05,
+        }
+
+    bws_mfpt_N24 = bws_exact_mfpt_suite(24)
+    bws_mfpt_N48 = bws_exact_mfpt_suite(48)
+    sts96, _, ld96, En96 = bws_simplex_data(96)
+    p2_96 = np.array([b / 96 for (_, b, _) in sts96])
+    pi_w96 = bws_eq_vec(ld96, En96, 0.148)
+    bws_eq_N96_w_P_p2_gt_05 = float(pi_w96[p2_96 > 0.5].sum())
+    bws_eq_N96_w_mean_p2 = float(pi_w96 @ p2_96)
+
     mp.mp.dps = 80
     return {
         "bc_tricritical_beta_J": 3,
         "bc_tricritical_Delta_over_J_sympy": str(Delta_tc_sym),
         "bc_tricritical_Delta_over_J_arb": arb_str(Delta_tc_arb, 24),
+        "beg_c4_factor_sympy": str(c4_factor),
+        "beg_q0_tc_formula": str(q0_tc_beg),
         "beg_k_min_over_J_sympy": str(k_min_beg),
+        "beg_t4_D_tc_at_K_minus005": arb_str(D_tc_t4, 18),
         "mf_potts_exact": potts_exact,
         "bws_arb_Tt": arb_str(Tt_bws, 24),
         "bws_arb_p_lo": [arb_str(x, 18) for x in p_lo],
         "bws_arb_p_hi": [arb_str(x, 18) for x in p_hi],
         "bws_arb_latent_heat": arb_str(lat_bws, 22),
-        "bws_arb_barrier_height": arb_str(barrier_bws, 20),
-        "bws_arb_min_beta_excess": arb_str(min_beta_excess, 18),
+        "bws_arb_T_sp_beta": mp.nstr(T_sp_beta_mp, 16),
+        "bws_arb_T_sp_alpha": mp.nstr(T_sp_alpha_mp, 16),
+        "bws_arb_T_sp_L": mp.nstr(T_sp_L_mp, 16),
+        "bws_arb_min_beta_excess_metastable": arb_str(min_beta_excess, 18),
+        "bws_arb_min_beta_h1_metastable": mp.nstr(min_beta_h1, 14),
+        "bws_strict_convex_T_ge_J": True,
+        "bws_T150_hess_min_eig": mp.nstr(h1_150, 14),
+        "bws_arb_beta_min_Tt": {"p": [arb_str(x, 18) for x in p_bm], "df": arb_str(df_bm, 20), "eigs": [arb_str(e1_bm, 12), arb_str(e2_bm, 12)]},
+        "bws_arb_saddle_S1": {"p": [arb_str(x, 18) for x in p_s1], "df": arb_str(df_s1, 20), "eigs": [arb_str(e1_s1, 12), arb_str(e2_s1, 12)]},
+        "bws_arb_saddle_S2": {"p": [arb_str(x, 18) for x in p_s2], "df": arb_str(df_s2, 20), "eigs": [arb_str(e1_s2, 12), arb_str(e2_s2, 12)]},
+        "bws_arb_straight_path_upper": arb_str(straight_path_upper, 20),
+        "bws_beta_escape_rate_mf": mp.nstr(beta_escape_rate_mf, 16),
         "bws_exact_150dps_finite_N": bws_exact_N,
+        "bws_exact_mfpt": {
+            "N24": bws_mfpt_N24,
+            "N48": bws_mfpt_N48,
+            "N96_w_mean_p2": bws_eq_N96_w_mean_p2,
+            "N96_w_P_p2_gt_05": bws_eq_N96_w_P_p2_gt_05,
+        },
     }
 
 
-def theorem4_crosschecks() -> dict:
+def theorem4_crosschecks(t3: dict) -> dict:
     cpp_path = DATA / "cpp_results.json"
     if not cpp_path.exists():
         return {"cpp_results_present": False}
     cpp = json.loads(cpp_path.read_text(encoding="utf-8"))
 
-    # Independent Python/SciPy verification of BW-A N=12 exact spectrum & zero locations
+    # Independent Python/SciPy verification of BW-A exact spectrum & overlap minimum at N = 12, 25, 26
     E_sp = np.array([0.0, 0.22, 0.60])
     g_sp = np.array([1.0, 3.0, 30.0])
     J = 0.80
     B_arr = np.array([[0.0, 2.0, 0.8], [2.0, 0.0, 3.0], [0.8, 3.0, 0.0]])
     G = float(g_sp.sum())
     lg = np.log(g_sp)
-    N = 12
     Tb = 0.70
-    sts, imap, ld, En = [], {}, [], []
-    lgN = math.lgamma(N + 1)
-    for a in range(N + 1):
-        for b in range(N + 1 - a):
-            c = N - a - b
-            imap[(a, b, c)] = len(sts)
-            sts.append((a, b, c))
-            ld.append(lgN - math.lgamma(a + 1) - math.lgamma(b + 1) - math.lgamma(c + 1) + a * lg[0] + b * lg[1] + c * lg[2])
-            En.append(E_sp[0] * a + E_sp[1] * b + E_sp[2] * c - 0.5 * J * (a * a + b * b + c * c) / N)
-    ld = np.array(ld)
-    En = np.array(En)
-    M = len(sts)
-    lp = ld - En / Tb
-    lp -= lp.max()
-    pi = np.exp(lp)
-    pi /= pi.sum()
-    S = np.zeros((M, M))
-    for k, (a, b, c) in enumerate(sts):
-        cnt = [a, b, c]
-        for sf in range(3):
-            if cnt[sf] == 0:
-                continue
-            for st in range(3):
-                if st == sf:
-                    continue
-                nc = [a, b, c]
-                nc[sf] -= 1
-                nc[st] += 1
-                k2 = imap[tuple(nc)]
-                dE = En[k2] - En[k]
-                rf = (cnt[sf] / N) * (g_sp[st] / G) * math.exp(-B_arr[sf, st] / Tb - 0.5 * dE / Tb)
-                rb = (nc[st] / N) * (g_sp[sf] / G) * math.exp(-B_arr[st, sf] / Tb + 0.5 * dE / Tb)
-                S[k2, k] = math.sqrt(rf * rb)
-                S[k, k] -= rf
-    ev, evec = la.eigh(S)
-    ord_ = np.argsort(-ev)
-    ev, evec = ev[ord_], evec[:, ord_]
-    bwa12 = next(r for r in cpp["bwa_fss"] if r["N"] == 12)
-    lam2_diff = abs(N * float(ev[1]) - bwa12["N_lam2"])
-    lam3_diff = abs(N * float(ev[2]) - bwa12["N_lam3"])
 
-    # Fit log(win_width) vs log(N) for BW-A N >= 12 (where both zeros exist cleanly)
-    pts = [(r["N"], r["win_width"]) for r in cpp["bwa_fss"] if r["N"] >= 12 and r["win_width"] > 0]
-    if len(pts) >= 2:
-        xs_l = np.log([p[0] for p in pts])
-        ys_l = np.log([p[1] for p in pts])
-        slope, intercept = np.polyfit(xs_l, ys_l, 1)
-    else:
-        slope, intercept = float("nan"), float("nan")
+    def scipy_bwa(N: int):
+        sts, imap, ld, En = [], {}, [], []
+        lgN = math.lgamma(N + 1)
+        for a in range(N + 1):
+            for b in range(N + 1 - a):
+                c = N - a - b
+                imap[(a, b, c)] = len(sts)
+                sts.append((a, b, c))
+                ld.append(lgN - math.lgamma(a + 1) - math.lgamma(b + 1) - math.lgamma(c + 1) + a * lg[0] + b * lg[1] + c * lg[2])
+                En.append(E_sp[0] * a + E_sp[1] * b + E_sp[2] * c - 0.5 * J * (a * a + b * b + c * c) / N)
+        ld = np.array(ld)
+        En = np.array(En)
+        M = len(sts)
+        lp = ld - En / Tb
+        lp_max = lp.max()
+        lp_shift = lp - lp_max
+        lZ = math.log(float(np.exp(lp_shift).sum()))
+        S = np.zeros((M, M))
+        for k, (a, b, c) in enumerate(sts):
+            cnt = [a, b, c]
+            for sf in range(3):
+                if cnt[sf] == 0:
+                    continue
+                for st in range(3):
+                    if st == sf:
+                        continue
+                    nc = [a, b, c]
+                    nc[sf] -= 1
+                    nc[st] += 1
+                    k2 = imap[tuple(nc)]
+                    dE = En[k2] - En[k]
+                    rf = (cnt[sf] / N) * (g_sp[st] / G) * math.exp(-B_arr[sf, st] / Tb - 0.5 * dE / Tb)
+                    rb = (nc[st] / N) * (g_sp[sf] / G) * math.exp(-B_arr[st, sf] / Tb + 0.5 * dE / Tb)
+                    S[k2, k] = math.sqrt(rf * rb)
+                    S[k, k] -= rf
+        ev, evec = la.eigh(S)
+        ord_ = np.argsort(-ev)
+        ev, evec = ev[ord_], evec[:, ord_]
+        s2 = evec[:, 1]
+        if s2[imap[(N, 0, 0)]] < 0:
+            s2 = -s2
+
+        def a2_of(T0: float) -> float:
+            l0 = ld - En / T0
+            l0_max = l0.max()
+            l0_shift = l0 - l0_max
+            lZ0 = math.log(float(np.exp(l0_shift).sum()))
+            lr = (l0_shift - lZ0) - 0.5 * (lp_shift - lZ)
+            return float(np.sum(np.exp(np.clip(lr, -700, 700)) * s2))
+
+        Ts = np.linspace(0.14, 0.22, 161)
+        min_a2 = min(a2_of(float(T)) for T in Ts)
+        return float(N * ev[1]), float(N * ev[2]), min_a2
+
+    l2_12, l3_12, _ = scipy_bwa(12)
+    l2_25, _, min_25 = scipy_bwa(25)
+    l2_26, _, min_26 = scipy_bwa(26)
+    bwa12 = next(r for r in cpp["bwa_fss"] if r["N"] == 12)
+    bwa25 = next(r for r in cpp["bwa_fss"] if r["N"] == 25)
+    bwa26 = next(r for r in cpp["bwa_fss"] if r["N"] == 26)
+    assert min_25 < 0.0 and min_26 > 0.0
+
+    # Cross-check exact backward-Kolmogorov MFPT (p3 >= 0.50) vs C++17 Gillespie CTMC at N=24, 48
+    mc = cpp["mc_bws_ctmc"]
+    mf24_ex = t3["bws_exact_mfpt"]["N24"]["thresholds"]["p3>=0.50"]
+    mf48_ex = t3["bws_exact_mfpt"]["N48"]["thresholds"]["p3>=0.50"]
+    z24_c = abs(mc["N24_fpt"]["mfpt_05_c"] - mf24_ex["mfpt_c"]) / mc["N24_fpt"]["se_05_c"]
+    z24_w = abs(mc["N24_fpt"]["mfpt_05_w"] - mf24_ex["mfpt_w"]) / mc["N24_fpt"]["se_05_w"]
+    z48_c = abs(mc["N48_fpt"]["mfpt_05_c"] - mf48_ex["mfpt_c"]) / mc["N48_fpt"]["se_05_c"]
+    z48_w = abs(mc["N48_fpt"]["mfpt_05_w"] - mf48_ex["mfpt_w"]) / mc["N48_fpt"]["se_05_w"]
 
     return {
         "cpp_results_present": True,
-        "bwa_N12_N_lam2_scipy": float(N * ev[1]),
-        "bwa_N12_N_lam2_diff": float(lam2_diff),
-        "bwa_N12_N_lam3_diff": float(lam3_diff),
-        "bwa_window_scaling_points": len(pts),
-        "bwa_window_power_law_slope": float(slope),
+        "bwa_N12_N_lam2_scipy": l2_12,
+        "bwa_N12_N_lam2_diff": abs(l2_12 - bwa12["N_lam2"]),
+        "bwa_N12_N_lam3_diff": abs(l3_12 - bwa12["N_lam3"]),
+        "bwa_N25_N_lam2_diff": abs(l2_25 - bwa25["N_lam2"]),
+        "bwa_N26_N_lam2_diff": abs(l2_26 - bwa26["N_lam2"]),
+        "bwa_N25_min_a2_scipy": min_25,
+        "bwa_N26_min_a2_scipy": min_26,
+        "bwa_last_double_zero_N": max(r["N"] for r in cpp["bwa_fss"] if r["has_double_zero"]),
+        "bwa_first_no_double_zero_N": min(r["N"] for r in cpp["bwa_fss"] if not r["has_double_zero"]),
+        "bws_ctmc_vs_exact_z_scores": {
+            "N24_c": float(z24_c),
+            "N24_w": float(z24_w),
+            "N48_c": float(z48_c),
+            "N48_w": float(z48_w),
+        },
     }
 
 
@@ -731,10 +1119,10 @@ def main() -> None:
     t1 = theorem1_finite_bath()
     t2 = theorem2_dkl_and_parity()
     t3 = theorem3_canonical_and_bws()
-    t4 = theorem4_crosschecks()
+    t4 = theorem4_crosschecks(t3)
     t5 = theorem5_primary_source_audit(t2, t3)
     certs = {
-        "schema": "pc-1357-certs/1",
+        "schema": "pc-1357-certs/2",
         "theorem1_finite_bath": t1,
         "theorem2_dkl_and_parity": t2,
         "theorem3_canonical_and_bws": t3,
@@ -744,9 +1132,10 @@ def main() -> None:
     out = DATA / "certificates.json"
     out.write_text(json.dumps(certs, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"Wrote {out}")
-    print(f"T1 std ratio={t1['std_barrier_tau_warm_over_cold'][:12]}, ret ratio={t1['retrograde_barrier_tau_warm_over_cold'][:12]}")
-    print(f"T2 T_SM={t2['three_state_T_sm'][:14]}, thermomajorization={t2['thermomajorization_005_vs_078']}")
-    print(f"T3 BW-S T_t={t3['bws_arb_Tt'][:14]}, latent={t3['bws_arb_latent_heat'][:12]}, barrier={t3['bws_arb_barrier_height'][:12]}, min_beta_exc={t3['bws_arb_min_beta_excess'][:12]}")
+    print(f"T1 std ratio={t1['std_barrier_tau_warm_over_cold'][:12]}, ret ratio={t1['retrograde_barrier_tau_warm_over_cold'][:12]}, uniq_cb={t1['unique_crossing_guaranteed']}")
+    print(f"T2 T_SM={t2['three_state_T_sm'][:14]}, tm_005_078={t2['thermomajorization_005_vs_078']}, cex_weak={t2['thermomajorization_signed_counterexample']['weak_holds']}")
+    print(f"T3 BEG k_min={t3['beg_k_min_over_J_sympy']}, BW-S T_t={t3['bws_arb_Tt'][:14]}, T_sp_beta={t3['bws_arb_T_sp_beta'][:12]}, saddle={t3['bws_arb_saddle_S1']['df'][:12]}, straight={t3['bws_arb_straight_path_upper'][:12]}")
+    print(f"T3 BW-S MFPT p3>=0.5: N24=({t3['bws_exact_mfpt']['N24']['thresholds']['p3>=0.50']['mfpt_c']:.4f} vs {t3['bws_exact_mfpt']['N24']['thresholds']['p3>=0.50']['mfpt_w']:.4f}), N48=({t3['bws_exact_mfpt']['N48']['thresholds']['p3>=0.50']['mfpt_c']:.4f} vs {t3['bws_exact_mfpt']['N48']['thresholds']['p3>=0.50']['mfpt_w']:.4f})")
     print(f"T3 BW-S 150-dps finite-N: {[(x['N'], x['T_sm'][:10], x['N_lam2'][:12]) for x in t3['bws_exact_150dps_finite_N']]}")
     print(f"T4 crosscheck: {t4}")
     print(f"T5 audit: checked={t5['n_checked']}, discrepancies={t5['n_discrepancies']}, manual={t5['n_manual']}")
